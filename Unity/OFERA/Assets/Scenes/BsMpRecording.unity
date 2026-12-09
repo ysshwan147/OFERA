@@ -5253,7 +5253,6 @@ MonoBehaviour:
   start_send: 0
   cam: {fileID: 1044987109}
   faceMeshRenderer: {fileID: 147265275}
-  BlendshapeSavePath: RecordedBlendshapes
 --- !u!1 &1914393965
 GameObject:
   m_ObjectHideFlags: 0

@@ -1,11 +1,10 @@
-﻿using System;
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using System.Net.Sockets;
 using System.Text;
 using Newtonsoft.Json;
-using System.Diagnostics;
 
 public class ARKit2GaussianAvatars : MonoBehaviour
 {
@@ -27,16 +26,24 @@ public class ARKit2GaussianAvatars : MonoBehaviour
 
     public bool start_send = false;
 
-    private StreamedData initStreamedData;
+    [SerializeField] private bool mirrorExpressions;
+    private Mesh blendshapeMesh;
+    private string[] blendshapeNames;
+    private string[] mirroredBlendshapeNames;
+
+    private byte[] updateBytes;
+    private float[] updateFloats;
+    private StreamedData frameUpdate;
 
     public int flame_out_dim = 50;
 
     [SerializeField] private string currentModel = null;
+    private string defaultModel;
 
-    private Dictionary<string, StreamedData> initCache = new();   // 모델명 -> init 데이터
-    private Dictionary<string, int> modelIds = new();             // 모델명 -> modelId
+    private Dictionary<string, StreamedData> initCache = new();
+    private Dictionary<string, int> modelIds = new();
 
-    private GameObject characterAvatar;
+    [SerializeField] private GameObject characterAvatarHead;
     [SerializeField] private GameObject characterAvatarLeftEye;
     [SerializeField] private GameObject characterAvatarRightEye;
     [SerializeField] private GameObject characterAvatarMouth;
@@ -60,103 +67,146 @@ public class ARKit2GaussianAvatars : MonoBehaviour
 
     void Start()
     {
+        if (headPly == null || gaussianSplatting == null || flame_out_dim != 50)
+        {
+            UnityEngine.Debug.LogError("Assign the headset mesh and Gaussian renderer; flame_out_dim must be 50.");
+            enabled = false;
+            return;
+        }
         arkitRenderer = headPly.GetComponent<SkinnedMeshRenderer>();
+        if (arkitRenderer == null || arkitRenderer.sharedMesh == null)
+        {
+            UnityEngine.Debug.LogError("The headset object requires a SkinnedMeshRenderer with a mesh.");
+            enabled = false;
+            return;
+        }
         gaussianSplatting = gaussianSplatting.GetComponent<GaussianSplatting>();
 
         if (flameGeneric != null)
             flameRenderer = flameGeneric.GetComponent<SkinnedMeshRenderer>();
 
+        if (hideCharacterAvatar)
+            ActivateCharacterModel();
+
         try
         {
             client = new TcpClient(serverIP, serverPort);
             stream = client.GetStream();
+            stream.ReadTimeout = 120000;
+            stream.WriteTimeout = 120000;
             UnityEngine.Debug.Log("Connected to Python server");
         }
         catch (Exception e)
         {
             UnityEngine.Debug.LogError("Connection failed: " + e.Message);
+            enabled = false;
+            return;
         }
 
 
-        PreloadModel("ours", "non_bda", "non_mia", "non_mia_non_bda", "mp2flame", "mat");
+        try
+        {
+            byte[] request = Encoding.UTF8.GetBytes("{\"cmd\":\"list\"}");
+            WriteMessage(request);
+            var response = JsonConvert.DeserializeObject<Dictionary<string, string[]>>(Encoding.UTF8.GetString(ReadMessage()));
+            if (response == null || !response.ContainsKey("models")) throw new InvalidOperationException("Missing model list");
+            var modelNames = response["models"];
+            if (modelNames == null || modelNames.Length == 0) throw new InvalidOperationException("No models advertised by the server");
+            currentModel = null;
+            PreloadModel(modelNames);
+            defaultModel = modelNames[0];
+            if (!modelIds.ContainsKey(defaultModel)) throw new InvalidOperationException($"Default model '{defaultModel}' was not loaded");
+            // The experiment scene keeps the tracked ARKit avatar until a model is selected.
+            if (!hideCharacterAvatar)
+                ActivateModel(defaultModel);
+        }
+        catch (Exception error)
+        {
+            UnityEngine.Debug.LogError("Model initialization failed: " + error.Message);
+            stream?.Close();
+            client?.Close();
+            enabled = false;
+        }
     }
 
     void Update()
     {
-        // (테스트) 키 입력으로 모델 전환
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha1)) { ActivateModel("mat"); }
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha2)) { ActivateModel("mp2flame"); }
-        
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha3)) { ActivateModel("non_bda"); }
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha4)) { ActivateModel("non_mia"); }
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha5)) { ActivateModel("ours"); }
+        if (Input.GetKeyDown(KeyCode.M))
+        {
+            mirrorExpressions = !mirrorExpressions;
+            Debug.Log($"Expression mirror {(mirrorExpressions ? "on" : "off")}");
+        }
 
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha6)) { ActivateModel("non_mia_non_bda"); }
-        
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha7)) { DeActivateModels(); }
-        if (!start_send && Input.GetKeyDown(KeyCode.Alpha8)) { ActivateCharacterModel(); }
-
-        if (!start_send && Input.GetKeyDown(KeyCode.T)) { start_send = true; }
+        if (!start_send)
+        {
+            if (NumberKeyPressed(KeyCode.Alpha1, KeyCode.Keypad1)) ActivateModel(defaultModel == "matrix" ? "matrix" : "mat");
+            if (NumberKeyPressed(KeyCode.Alpha2, KeyCode.Keypad2)) ActivateModel(defaultModel == "linear" ? "linear" : "mp2flame");
+            if (NumberKeyPressed(KeyCode.Alpha3, KeyCode.Keypad3)) ActivateModel("non_bda");
+            if (NumberKeyPressed(KeyCode.Alpha4, KeyCode.Keypad4)) ActivateModel("non_mia");
+            if (NumberKeyPressed(KeyCode.Alpha5, KeyCode.Keypad5)) ActivateModel(defaultModel);
+            if (NumberKeyPressed(KeyCode.Alpha6, KeyCode.Keypad6)) ActivateModel("non_mia_non_bda");
+            if (NumberKeyPressed(KeyCode.Alpha7, KeyCode.Keypad7)) DeActivateModels();
+            if (NumberKeyPressed(KeyCode.Alpha8, KeyCode.Keypad8)) ActivateCharacterModel();
+            if (currentModel != null && Input.GetKeyDown(KeyCode.T)) start_send = true;
+        }
         if (start_send && Input.GetKeyDown(KeyCode.F)) { start_send = false; }
 
-        if (start_send)
+        if (start_send && currentModel != null && modelIds.ContainsKey(currentModel))
         {
-            var blendshapes = new Dictionary<string, float>();
+            Mesh mesh = arkitRenderer.sharedMesh;
+            if (mesh == null)
+                return;
+            if (mesh != blendshapeMesh)
+                CacheBlendshapeNames(mesh);
 
-            for (int i = 0; i < arkitRenderer.sharedMesh.blendShapeCount; i++)
-            {
-                string name = arkitRenderer.sharedMesh.GetBlendShapeName(i);
-                float weight = arkitRenderer.GetBlendShapeWeight(i);
-                blendshapes[name] = weight;
-            }
+            string[] names = mirrorExpressions ? mirroredBlendshapeNames : blendshapeNames;
+            var blendshapes = new Dictionary<string, float>(names.Length);
+            for (int i = 0; i < names.Length; i++)
+                blendshapes[names[i]] = arkitRenderer.GetBlendShapeWeight(i);
 
-            Stopwatch sw = Stopwatch.StartNew();
             float[] gaussianBytes = SendBlendshapes(blendshapes);
-            sw.Stop();
-            UnityEngine.Debug.Log($"SendBlendshapes Time: {sw.ElapsedMilliseconds} ms");
 
             if (gaussianBytes == null) return;
 
-            sw = Stopwatch.StartNew();
             StreamedData streamedData = DataParsing(gaussianBytes);
-            sw.Stop();
-            UnityEngine.Debug.Log($"DataParsing Time: {sw.ElapsedMilliseconds} ms");
+            if (streamedData.count != initCache[currentModel].count)
+            {
+                UnityEngine.Debug.LogError("Gaussian count changed after initialization.");
+                start_send = false;
+                return;
+            }
 
             int id = modelIds[currentModel];
 
-            UnityEngine.Debug.Log($"model ID: {id}, count: {streamedData.count}");
 
-            // SH/opacity는 initCache[currentModel]에서 유지
+
             streamedData.opacity = initCache[currentModel].opacity;
             streamedData.sh = initCache[currentModel].sh;
 
-            // modelId 타겟 업데이트 (opacity/sh는 그대로 전달 or null 허용 시 생략)
-            sw = Stopwatch.StartNew();
+
             gaussianSplatting.UpdateStreamedModelDataById(id, streamedData.pos, streamedData.rot, streamedData.scale, streamedData.opacity, streamedData.sh, streamedData.count);
-            sw.Stop();
-            UnityEngine.Debug.Log($"UpdateStreamedModelDataById Time: {sw.ElapsedMilliseconds} ms");
 
             if (flameRenderer != null)
             {
-                for (int i = 0; i < Mathf.Min(flame_out_dim, flameRenderer.sharedMesh.blendShapeCount); i++)
+                for (int i = 0; i < Mathf.Min(flame_out_dim, flameRenderer.sharedMesh.blendShapeCount - 300); i++)
                 {
                     flameRenderer.SetBlendShapeWeight(300 + i, streamedData.expr[i] * 100f);
                 }
 
                 // Apply jaw pose (Euler angles)
-                jawBone.transform.localRotation = Quaternion.Euler(
+                if (jawBone != null) jawBone.transform.localRotation = Quaternion.Euler(
                     streamedData.jawPose[0],
                     -streamedData.jawPose[1],
                     -streamedData.jawPose[2]
                 );
 
                 // Apply eye poses
-                leftEye.transform.localRotation = Quaternion.Euler(
+                if (leftEye != null) leftEye.transform.localRotation = Quaternion.Euler(
                     streamedData.eyesPose[0],
                     -streamedData.eyesPose[1],
                     -streamedData.eyesPose[2]
                 );
-                rightEye.transform.localRotation = Quaternion.Euler(
+                if (rightEye != null) rightEye.transform.localRotation = Quaternion.Euler(
                     streamedData.eyesPose[3],
                     -streamedData.eyesPose[4],
                     -streamedData.eyesPose[5]
@@ -165,82 +215,122 @@ public class ARKit2GaussianAvatars : MonoBehaviour
         }
     }
 
+    private void CacheBlendshapeNames(Mesh mesh)
+    {
+        blendshapeMesh = mesh;
+        blendshapeNames = new string[mesh.blendShapeCount];
+        mirroredBlendshapeNames = new string[mesh.blendShapeCount];
+        for (int i = 0; i < blendshapeNames.Length; i++)
+        {
+            string name = mesh.GetBlendShapeName(i);
+            blendshapeNames[i] = name;
+            mirroredBlendshapeNames[i] = MirrorBlendshapeName(name);
+        }
+    }
+
+    private static string MirrorBlendshapeName(string name)
+    {
+        if (!name.StartsWith("bls_head.", StringComparison.Ordinal))
+            return name;
+        if (name.EndsWith("Left", StringComparison.Ordinal))
+            return name.Substring(0, name.Length - "Left".Length) + "Right";
+        if (name.EndsWith("Right", StringComparison.Ordinal))
+            return name.Substring(0, name.Length - "Right".Length) + "Left";
+        return name;
+    }
+
+    private static bool NumberKeyPressed(KeyCode number, KeyCode keypad)
+    {
+        return Input.GetKeyDown(number) || Input.GetKeyDown(keypad);
+    }
+
     void OnApplicationQuit()
     {
         stream?.Close();
         client?.Close();
     }
 
+    void OnDestroy()
+    {
+        stream?.Dispose();
+        client?.Dispose();
+        modelIds.Clear();
+        initCache.Clear();
+        updateBytes = null;
+        updateFloats = null;
+        frameUpdate = default;
+    }
+
     void PreloadModel(params string[] modelNames)
     {
         var pending = new List<PendingInit>();
 
-        // 1) 모든 모델 init 수신 & 파싱
+
         foreach (var name in modelNames)
         {
             try
             {
-                // 서버에 select 요청해서(또는 list 후 하나씩) 해당 모델의 init 1회 수신
-                SendCommandSelect(name, false); // 서버는 init 페이로드를 전송
+
+                SendCommandSelect(name, false);
 
                 float[] init = InitReceiveResponse();
                 if (init == null || init.Length == 0)
                 {
-                    UnityEngine.Debug.LogError($"[{name}] init 수신 실패");
+                    Debug.LogError($"[{name}] No initialization data received.");
                     continue;
                 }
 
-                var sd = InitDataParsing(init); // pos/rot/scale/opacity/sh 분리
+                var sd = InitDataParsing(init);
                 if (sd.count <= 0)
                 {
-                    UnityEngine.Debug.LogError($"[{name}] 유효하지 않은 gaussian count");
+                    Debug.LogError($"[{name}] Invalid Gaussian count.");
                     continue;
                 }
 
-                initCache[name] = sd;
                 pending.Add(new PendingInit { name = name, sd = sd, count = sd.count });
             }
             catch (Exception e)
             {
-                UnityEngine.Debug.LogError($"[{name}] Preload 실패: {e.Message}");
+                Debug.LogError($"[{name}] Preload failed: {e.Message}");
             }
         }
 
         if (pending.Count == 0)
         {
-            UnityEngine.Debug.LogWarning("PreloadModels: 로드 가능한 모델이 없습니다.");
+            Debug.LogWarning("No Gaussian models could be preloaded.");
             return;
         }
 
-        // 2) 작은 모델부터 올리도록 정렬
+
         pending.Sort((a, b) => a.count.CompareTo(b.count));
 
-        // 3) GPU 업로드 (초기 비활성)
+
         foreach (var item in pending)
         {
             var sd = item.sd;
             int id = gaussianSplatting.AddStreamedModelData(sd.pos, sd.rot, sd.scale, sd.opacity, sd.sh, sd.count);
             if (id <= 0)
             {
-                UnityEngine.Debug.LogError($"[{item.name}] AddStreamedModelData 실패");
+                Debug.LogError($"[{item.name}] Failed to register the streamed model.");
                 continue;
             }
 
-            // 초기엔 비활성(충돌 방지)
+
             gaussianSplatting.SetStreamedModelActive(id, false);
 
             modelIds[item.name] = id;
-            UnityEngine.Debug.Log($"[{item.name}] 프리로드 완료: count={item.count}, modelId={id}");
+            initCache[item.name] = new StreamedData { count = sd.count, opacity = sd.opacity, sh = sd.sh };
+            Debug.Log($"[{item.name}] Preloaded {item.count} Gaussians (model {id}).");
         }
     }
 
     void ActivateModel(string name)
     {
-        if (currentModel == name) return;
-        // 서버도 같은 모델로 스위칭(추론 일관성). init은 이미 캐시했으니 서버가 다시 보내도 무시 가능.
+        if (string.IsNullOrEmpty(name) || !modelIds.ContainsKey(name) || currentModel == name) return;
+
         SendCommandSelect(name, true);
 
-        // 모든 모델 비활성 → 대상만 활성
+
         foreach (var kv in modelIds) gaussianSplatting.SetStreamedModelActive(kv.Value, false);
         gaussianSplatting.SetStreamedModelActive(modelIds[name], true);
 
@@ -248,30 +338,22 @@ public class ARKit2GaussianAvatars : MonoBehaviour
 
         if (hideCharacterAvatar)
         {
-            if (characterAvatar == null)
-            {
-                characterAvatar = GameObject.Find("BlendshapeMappingExampleARKIT_A2E - Mirrored_NormalRecalc");
-            }
-            if (characterAvatar == null)
-            {
-                characterAvatar = GameObject.Find("BlendshapeMappingExampleARKIT_A2E - Mirrored");
-            }
-            characterAvatar.SetActive(false);
-            characterAvatarLeftEye.SetActive(false);
-            characterAvatarRightEye.SetActive(false);
-            characterAvatarMouth.SetActive(false);
+            if (characterAvatarHead != null) characterAvatarHead.SetActive(false);
+            if (characterAvatarLeftEye != null) characterAvatarLeftEye.SetActive(false);
+            if (characterAvatarRightEye != null) characterAvatarRightEye.SetActive(false);
+            if (characterAvatarMouth != null) characterAvatarMouth.SetActive(false);
         }
 
-        UnityEngine.Debug.Log($"[{name}] active 완료");
+        Debug.Log($"[{name}] Activated.");
     }
 
     void DeActivateModels()
     {
         string name = currentModel;
 
-        // 모든 모델 비활성 → 대상만 활성
+
         foreach (var kv in modelIds) gaussianSplatting.SetStreamedModelActive(kv.Value, false);
-        gaussianSplatting.SetStreamedModelActive(modelIds[name], false);
+        if (name != null && modelIds.ContainsKey(name)) gaussianSplatting.SetStreamedModelActive(modelIds[name], false);
 
         currentModel = null;
     }
@@ -280,27 +362,19 @@ public class ARKit2GaussianAvatars : MonoBehaviour
     {
         string name = currentModel;
 
-        // 모든 모델 비활성 → 대상만 활성
+
         foreach (var kv in modelIds) gaussianSplatting.SetStreamedModelActive(kv.Value, false);
-        gaussianSplatting.SetStreamedModelActive(modelIds[name], false);
+        if (name != null && modelIds.ContainsKey(name)) gaussianSplatting.SetStreamedModelActive(modelIds[name], false);
 
         currentModel = null;
 
-        if (characterAvatar == null)
-        {
-            characterAvatar = GameObject.Find("BlendshapeMappingExampleARKIT_A2E - Mirrored_NormalRecalc");
-        }
-        if (characterAvatar == null)
-        {
-            characterAvatar = GameObject.Find("BlendshapeMappingExampleARKIT_A2E - Mirrored");
-        }
-        characterAvatar.SetActive(true);
-        characterAvatarLeftEye.SetActive(true);
-        characterAvatarRightEye.SetActive(true);
-        characterAvatarMouth.SetActive(true);
+        if (characterAvatarHead != null) characterAvatarHead.SetActive(true);
+        if (characterAvatarLeftEye != null) characterAvatarLeftEye.SetActive(true);
+        if (characterAvatarRightEye != null) characterAvatarRightEye.SetActive(true);
+        if (characterAvatarMouth != null) characterAvatarMouth.SetActive(true);
     }
 
-    // 컨트롤 메시지 전송 (cmd/select)
+
     private void SendCommandSelect(string modelName, bool no_init)
     {
         var obj = new Dictionary<string, object> {
@@ -309,111 +383,75 @@ public class ARKit2GaussianAvatars : MonoBehaviour
             {"no_init", no_init }
         };
         string json = JsonConvert.SerializeObject(obj);
-        byte[] message = Encoding.UTF8.GetBytes(json);
-        byte[] len = BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(message.Length));
-        stream.Write(len, 0, 4);
+        WriteMessage(Encoding.UTF8.GetBytes(json));
+    }
+
+    // Requests use big-endian byte lengths; Gaussian floats remain little-endian.
+    private void WriteMessage(byte[] message)
+    {
+        byte[] prefix = BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(message.Length));
+        stream.Write(prefix, 0, prefix.Length);
         stream.Write(message, 0, message.Length);
     }
 
-    // Call this with a dictionary of 51 ARKit blendshape values (normalized to 0~100)
+    private byte[] ReadExact(int count, byte[] reuse = null)
+    {
+        byte[] buffer = reuse != null && reuse.Length == count ? reuse : new byte[count];
+        int offset = 0;
+        while (offset < count)
+        {
+            int received = stream.Read(buffer, offset, count - offset);
+            if (received == 0) throw new System.IO.EndOfStreamException("Python server disconnected");
+            offset += received;
+        }
+        return buffer;
+    }
+
+    private byte[] ReadMessage(byte[] reuse = null)
+    {
+        int length = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(ReadExact(4), 0));
+        if (length <= 0 || length > 256 * 1024 * 1024) throw new InvalidOperationException("Invalid packet length");
+        return ReadExact(length, reuse);
+    }
+
+    private float[] ReadFloats()
+    {
+        byte[] message = ReadMessage();
+        if (message.Length % sizeof(float) != 0) throw new InvalidOperationException("Invalid float packet");
+        float[] result = new float[message.Length / sizeof(float)];
+        Buffer.BlockCopy(message, 0, result, 0, message.Length);
+        return result;
+    }
+
     private float[] SendBlendshapes(Dictionary<string, float> blendshapes)
     {
         try
         {
-            string json = JsonConvert.SerializeObject(blendshapes);
-            byte[] message = Encoding.UTF8.GetBytes(json);
-            byte[] lengthPrefix = BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(message.Length));
-
-            stream.Write(lengthPrefix, 0, 4);
-            stream.Write(message, 0, message.Length);
-
-            // Receive response
-            byte[] lenBuf = new byte[4];
-            stream.Read(lenBuf, 0, 4);
-            int msgLen = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(lenBuf, 0));
-
-            byte[] msgBuf = new byte[msgLen];
-            int read = 0;
-            while (read < msgLen)
-            {
-                read += stream.Read(msgBuf, read, msgLen - read);
-            }
-
-            int floatCount = msgLen / 4;
-            float[] result = new float[floatCount];
-            Buffer.BlockCopy(msgBuf, 0, result, 0, msgLen);
-
-            return result;
+            WriteMessage(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(blendshapes)));
+            updateBytes = ReadMessage(updateBytes);
+            if (updateBytes.Length % sizeof(float) != 0) throw new InvalidOperationException("Invalid float packet");
+            int count = updateBytes.Length / sizeof(float);
+            if (updateFloats == null || updateFloats.Length != count) updateFloats = new float[count];
+            Buffer.BlockCopy(updateBytes, 0, updateFloats, 0, updateBytes.Length);
+            return updateFloats;
         }
-        catch (Exception e)
+        catch (Exception error)
         {
-            UnityEngine.Debug.LogError("Error communicating with server: " + e.Message);
+            UnityEngine.Debug.LogError("Inference connection failed: " + error.Message);
+            start_send = false;
+            enabled = false;
+            stream?.Close();
+            client?.Close();
             return null;
         }
     }
 
-    private float[] InitReceiveResponse()
-    {
-        try
-        {
-            byte[] lenBuf = new byte[4];
-            int readLen = stream.Read(lenBuf, 0, 4);
-            if (readLen < 4)
-            {
-                UnityEngine.Debug.LogError("Failed to read length prefix");
-                return null;
-            }
-
-            int msgLen = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(lenBuf, 0));
-            byte[] msgBuf = new byte[msgLen];
-            int read = 0;
-            while (read < msgLen)
-            {
-                read += stream.Read(msgBuf, read, msgLen - read);
-            }
-
-            int floatCount = msgLen / 4;
-            float[] result = new float[floatCount];
-            Buffer.BlockCopy(msgBuf, 0, result, 0, msgLen);
-
-            return result;
-        }
-        catch (Exception e)
-        {
-            UnityEngine.Debug.LogError("Error receiving initial message: " + e.Message);
-            return null;
-        }
-    }
-
-    private void InitDataStream(StreamedData gaussianData)
-    {
-        float[] pos = gaussianData.pos;
-        float[] rot = gaussianData.rot;
-        float[] scale = gaussianData.scale;
-        float[] opacity = gaussianData.opacity;
-        float[] sh = gaussianData.sh;
-        int count = gaussianData.count;
-
-        UnityEngine.Debug.Log(count);
-
-        gaussianSplatting.InitStreamedModelData(pos, rot, scale, opacity, sh, count);
-    }
-    private void UpdateDataStream(StreamedData gaussianData)
-    {
-        float[] pos = gaussianData.pos;
-        float[] rot = gaussianData.rot;
-        float[] scale = gaussianData.scale;
-        float[] opacity = gaussianData.opacity;
-        float[] sh = gaussianData.sh;
-        int count = gaussianData.count;
-
-        gaussianSplatting.UpdateStreamedModelData(pos, rot, scale, opacity, sh, count);
-    }
-
+    private float[] InitReceiveResponse() { return ReadFloats(); }
 
     private StreamedData InitDataParsing(float[] data)
     {
         float[] flameData = new float[109];
+        if (data.Length < 109 || (data.Length - 109) % 59 != 0) throw new InvalidOperationException("Invalid initialization packet");
         float[] gaussianData = new float[data.Length - 109];
 
         Buffer.BlockCopy(data, 0, flameData, 0, flameData.Length * sizeof(float));
@@ -448,7 +486,7 @@ public class ARKit2GaussianAvatars : MonoBehaviour
             Array.Copy(gaussianData, i * 59 + 11, sh, i * 48, 48);
         }
 
-        initStreamedData = new StreamedData
+        return new StreamedData
         {
             expr = expr,
             jawPose = jawPose,
@@ -461,54 +499,39 @@ public class ARKit2GaussianAvatars : MonoBehaviour
             count = count
         };
 
-        return initStreamedData;
     }
 
     private StreamedData DataParsing(float[] data)
     {
-        int flame_data_dim = flame_out_dim + 9;
-        float[] flameData = new float[flame_data_dim];
-        float[] gaussianData = new float[data.Length - flame_data_dim];
+        int prefix = flame_out_dim + 9;
+        if (data.Length < prefix || (data.Length - prefix) % 10 != 0)
+            throw new InvalidOperationException("Invalid update packet");
 
-        Buffer.BlockCopy(data, 0, flameData, 0, flameData.Length * sizeof(float));
-        Buffer.BlockCopy(data, flameData.Length * sizeof(float), gaussianData, 0, gaussianData.Length * sizeof(float));
-
-        if (gaussianData.Length % 10 != 0)
+        int count = (data.Length - prefix) / 10;
+        if (frameUpdate.pos == null || frameUpdate.count != count)
         {
-            UnityEngine.Debug.LogError("Gaussian data length is invalid!");
+            frameUpdate = new StreamedData
+            {
+                count = count,
+                expr = new float[flame_out_dim],
+                jawPose = new float[3],
+                eyesPose = new float[6],
+                pos = new float[count * 3],
+                rot = new float[count * 4],
+                scale = new float[count * 3],
+            };
         }
 
-        float[] expr = new float[flame_out_dim];
-        float[] jawPose = new float[3];
-        float[] eyesPose = new float[6];
-
-        Buffer.BlockCopy(flameData, 0, expr, 0, flame_out_dim * sizeof(float));
-        Buffer.BlockCopy(flameData, flame_out_dim * sizeof(float), jawPose, 0, 3 * sizeof(float));
-        Buffer.BlockCopy(flameData, (flame_out_dim + 3) * sizeof(float), eyesPose, 0, 6 * sizeof(float));
-
-        int count = gaussianData.Length / 10;
-        float[] pos = new float[count * 3];
-        float[] rot = new float[count * 4];
-        float[] scale = new float[count * 3];
-
+        Array.Copy(data, 0, frameUpdate.expr, 0, flame_out_dim);
+        Array.Copy(data, flame_out_dim, frameUpdate.jawPose, 0, 3);
+        Array.Copy(data, flame_out_dim + 3, frameUpdate.eyesPose, 0, 6);
         for (int i = 0; i < count; i++)
         {
-            Array.Copy(gaussianData, i * 10 + 0, pos, i * 3, 3);
-            Array.Copy(gaussianData, i * 10 + 3, rot, i * 4, 4);
-            Array.Copy(gaussianData, i * 10 + 7, scale, i * 3, 3);
+            int offset = prefix + i * 10;
+            Array.Copy(data, offset, frameUpdate.pos, i * 3, 3);
+            Array.Copy(data, offset + 3, frameUpdate.rot, i * 4, 4);
+            Array.Copy(data, offset + 7, frameUpdate.scale, i * 3, 3);
         }
-
-        return new StreamedData
-        {
-            expr = expr,
-            jawPose = jawPose,
-            eyesPose = eyesPose,
-            pos = pos,
-            rot = rot,
-            scale = scale,
-            opacity = initStreamedData.opacity,
-            sh = initStreamedData.sh,
-            count = count
-        };
+        return frameUpdate;
     }
 }

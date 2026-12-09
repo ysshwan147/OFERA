@@ -9,28 +9,24 @@ using UnityEditor;
 public class AvatarRootAligner : MonoBehaviour
 {
     [Header("References")]
-    [Tooltip("VR 리그의 카메라(센터 아이) 또는 일반 메인 카메라. 비워두면 자동 탐색합니다.")]
+    [Tooltip("Center-eye or main camera. Uses Camera.main if omitted.")]
     public Transform cameraTransform;
 
     [Header("Placement")]
-    [Tooltip("카메라 정면으로부터 떨어뜨릴 거리 (m)")]
+    [Tooltip("Placement distance in front of the camera, in meters.")]
     public float forwardDistance = 1.5f;
-    [Tooltip("배치 시 추가 높이 오프셋 (m)")]
+    [Tooltip("Additional placement height in meters.")]
     public float heightOffset = 0.0f;
-    [Tooltip("Yaw(수평 회전)만 맞추기 (권장)")]
+    [Tooltip("Align horizontal rotation only.")]
     public bool alignYawOnly = true;
-    [Tooltip("바닥에 스냅(Physics.Raycast로 바닥 감지)")]
+    [Tooltip("Snap to the floor using a raycast.")]
     public bool snapToFloor = false;
-    [Tooltip("바닥 레이어 마스크")]
+    [Tooltip("Layers included in floor raycasts.")]
     public LayerMask floorMask = ~0;
 
-    // ─────────────────────────────────────────────────────────────
-    // 인스펙터 버튼/컨텍스트 메뉴로 호출할 공개 함수
-    // ─────────────────────────────────────────────────────────────
     [ContextMenu("Align Now")]
     public void AlignNow()
     {
-        // 카메라 자동 탐색
         if (cameraTransform == null)
         {
             var cam = Camera.main;
@@ -39,21 +35,18 @@ public class AvatarRootAligner : MonoBehaviour
 
         if (cameraTransform == null)
         {
-            Debug.LogWarning("[AvatarRootAligner] cameraTransform을 찾지 못해 정렬을 건너뜁니다.");
+            Debug.LogWarning("[AvatarRootAligner] No camera found. Placement was skipped.");
             return;
         }
 
-        // 카메라의 수평 방향 벡터 계산
         Vector3 fwd = cameraTransform.forward;
         fwd.y = 0f;
         if (fwd.sqrMagnitude < 1e-6f) fwd = Vector3.forward;
         fwd.Normalize();
 
-        // 타겟 위치: 카메라 앞 + 높이 오프셋
         Vector3 targetPos = cameraTransform.position + fwd * forwardDistance;
         targetPos.y += heightOffset;
 
-        // 바닥 스냅(선택)
         if (snapToFloor)
         {
             Ray ray = new Ray(targetPos + Vector3.up * 2f, Vector3.down);
@@ -63,7 +56,6 @@ public class AvatarRootAligner : MonoBehaviour
             }
         }
 
-        // 회전: yaw만 또는 전체 회전
         Quaternion targetRot;
         if (alignYawOnly)
         {
@@ -78,7 +70,6 @@ public class AvatarRootAligner : MonoBehaviour
             targetRot = cameraTransform.rotation * Quaternion.Euler(0, 180f, 0);
         }
 
-        // 배치
         transform.SetPositionAndRotation(targetPos, targetRot);
     }
 }

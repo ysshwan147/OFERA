@@ -87,3 +87,11 @@ Assets/**/NersembleClip/
 Assets/**/GaussianSplattingPlugin/
 
 submodules/
+.runs/
+/runs/
+/avatars/
+/docs/
+/tests/
+/readme_refac.md
+/Unity/OFERA/Assets/RecordedBlendshapes/
+/Unity/OFERA/Assets/RecordedBlendshapes.meta

@@ -6,7 +6,8 @@ public class BlendshapeReplayer : MonoBehaviour
 {
     public SkinnedMeshRenderer faceMeshRenderer;
     public string BlendshapeSavePath = "RecordedBlendshapes";
-    public string loadFilePath = "BlendshapeData.csv";
+    [Tooltip("CSV filename within BlendshapeSavePath, or an absolute file path.")]
+    public string loadFilePath;
     private List<Dictionary<string, float>> frameData;
     private List<string> blendshapeNames;
     private int currentFrame = 0;
@@ -18,17 +19,26 @@ public class BlendshapeReplayer : MonoBehaviour
 
     public float factor = 100.0f;
 
-    [Range(0, 1000)] public int manualFrame = 0; // 슬라이더로 제어
-    public bool manualControl = false; // 슬라이더 수동 조작 모드 활성화 여부
+    [Range(0, 1000)] public int manualFrame = 0;
+    public bool manualControl = false;
 
     private int lastManualFrame = -1;
 
     void Start()
     {
-        // if (avaturn) factor = 0.01f;
-
+        if (string.IsNullOrWhiteSpace(loadFilePath))
+        {
+            enabled = false;
+            return;
+        }
         string directoryPath = Path.Combine(Application.dataPath, BlendshapeSavePath);
         string saveFilePath = Path.Combine(directoryPath, loadFilePath);
+        if (!File.Exists(saveFilePath))
+        {
+            Debug.LogWarning($"Blendshape recording not found: {saveFilePath}");
+            enabled = false;
+            return;
+        }
 
         Dictionary<string, string> blendShapeMap = new()
         {
@@ -114,7 +124,6 @@ public class BlendshapeReplayer : MonoBehaviour
             }
         }
 
-        // 슬라이더 범위 재설정
         manualFrame = 0;
         lastManualFrame = -1;
     }

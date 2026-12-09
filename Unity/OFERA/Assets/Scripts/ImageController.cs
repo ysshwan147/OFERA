@@ -9,23 +9,23 @@ using TMPro;
 public class ImageController : MonoBehaviour
 {
     [Header("Targets")]
-    [Tooltip("이미지를 표시할 RawImage (UI).")]
+    [Tooltip("RawImage that displays the current image.")]
     public RawImage targetImage;
 
     [Header("UI")]
-    [Tooltip("캡션 텍스트 (TextMeshProUGUI). 비워두면 아래 Text를 사용하거나 생략됩니다.")]
+    [Tooltip("Optional caption. Uses the fallback Text component when available.")]
     public TextMeshProUGUI captionTMP;
-    [Tooltip("남은 시간을 표시할 TextMeshProUGUI (선택).")]
+    [Tooltip("Optional text that shows the remaining time.")]
     public TextMeshProUGUI timeTMP;
 
     [Header("Playback Flags (Inspector controllable)")]
-    [Tooltip("true면 리스트 전체를 순차적으로 재생")]
+    [Tooltip("Play all images in sequence.")]
     public bool continuousPlay = true;
-    [Tooltip("continuousPlay=false 일 때만 의미: true면 현재 클립 반복 재생")]
+    [Tooltip("Repeat the current image when continuous playback is disabled.")]
     public bool loop = false;
-    [Tooltip("버튼(또는 외부 호출)로 다음 클립으로 이동시키는 트리거. Update에서 소비됩니다.")]
+    [Tooltip("Request a move to the next image on the next update.")]
     public bool nextClip = false;
-    [Tooltip("true면 nextClip은 무시되고, 각 이미지의 duration 이후 자동으로 다음으로 이동")]
+    [Tooltip("Advance automatically after each image duration.")]
     public bool timeLimitClip = false;
 
     [Header("List of Images")]
@@ -33,7 +33,7 @@ public class ImageController : MonoBehaviour
 
     [Header("State")]
     public int currentIndex = 0;
-    [Tooltip("시작 시 자동 재생")]
+    [Tooltip("Start playback automatically.")]
     public bool playOnStart = true;
 
     float _timer = 0f;
@@ -42,11 +42,11 @@ public class ImageController : MonoBehaviour
     [Serializable]
     public struct ImageItem
     {
-        [Tooltip("표시할 텍스처 (PNG/JPG 등).")]
+        [Tooltip("Texture to display.")]
         public Texture2D texture;
-        [Tooltip("캡션 텍스트 (비어 있으면 texture.name 사용).")]
+        [Tooltip("Caption. Uses the texture name if blank.")]
         public string text;
-        [Tooltip("timeLimitClip=true일 때 이 이미지가 표시될 시간(초).")]
+        [Tooltip("Display time in seconds when timed playback is enabled.")]
         public float duration;
 
         public ImageItem(Texture2D tex, string t = "", float d = 3f)
@@ -63,7 +63,6 @@ public class ImageController : MonoBehaviour
         {
             targetImage = GetComponentInChildren<RawImage>();
         }
-        // 캡션 컴포넌트 자동 탐색(있으면)
 
         if (captionTMP == null) captionTMP = GetComponentInChildren<TextMeshProUGUI>();
     }
@@ -72,7 +71,7 @@ public class ImageController : MonoBehaviour
     {
         if (items.Count == 0)
         {
-            Debug.LogWarning("[ImageController] items가 비어 있습니다.");
+            Debug.LogWarning("[ImageController] No images are configured.");
             return;
         }
 
@@ -87,14 +86,13 @@ public class ImageController : MonoBehaviour
     {
         if (items.Count == 0 || targetImage == null) { UpdateTimeUI(0f, 0f, false); return; }
 
-        // 테스트용 키(선택): N=다음, L=루프 토글, C=연속 토글
+        // Keyboard controls: N advances, L toggles looping, C toggles sequence playback.
         if (Input.GetKeyDown(KeyCode.N)) nextClip = true;
         if (Input.GetKeyDown(KeyCode.L)) loop = !loop;
         if (Input.GetKeyDown(KeyCode.C)) continuousPlay = !continuousPlay;
 
         if (!_isPlaying)
         {
-            // 재생 중이 아니면 숨기거나 0초 표시
             UpdateTimeUI(0f, 0f, false);
             return;
         }
@@ -106,7 +104,6 @@ public class ImageController : MonoBehaviour
             _timer += Time.deltaTime;
             float dur = Mathf.Max(0.01f, item.duration <= 0f ? 3f : item.duration);
 
-            // ▼ 남은 시간 UI 업데이트
             UpdateTimeUI(_timer, dur, true);
 
             if (_timer >= dur)
@@ -114,11 +111,10 @@ public class ImageController : MonoBehaviour
                 _timer = 0f;
                 GoNext_Auto();
             }
-            nextClip = false; // timeLimitClip 중에는 무시
+            nextClip = false;
         }
         else
         {
-            // timeLimitClip이 꺼져 있으면 남은 시간 UI 비활성/초기화
             UpdateTimeUI(0f, 0f, false);
 
             if (nextClip)
@@ -181,12 +177,10 @@ public class ImageController : MonoBehaviour
     {
         if (continuousPlay)
         {
-            // 전체 순차 재생
             int next = currentIndex + 1;
             if (next >= items.Count)
             {
-                // 리스트 끝
-                _isPlaying = false; // 자동 종료
+                _isPlaying = false;
                 return;
             }
             currentIndex = next;
@@ -194,16 +188,13 @@ public class ImageController : MonoBehaviour
         }
         else
         {
-            // continuousPlay=false 인 경우 자동으로는 넘어가지 않음
             if (loop)
             {
-                // 현재 이미지 반복(다시 시작)
                 _timer = 0f;
                 ApplyItem(currentIndex);
             }
             else
             {
-                // 멈춤
                 _isPlaying = false;
             }
         }
@@ -213,11 +204,9 @@ public class ImageController : MonoBehaviour
     {
         if (continuousPlay)
         {
-            // 전체 순차 재생 중 "다음" 입력 시
             int next = currentIndex + 1;
             if (next >= items.Count)
             {
-                // 끝이면 멈춤
                 _isPlaying = false;
                 return;
             }
@@ -227,20 +216,16 @@ public class ImageController : MonoBehaviour
         }
         else
         {
-            // 개별 모드: loop / stop / nextClip
             if (loop)
             {
-                // 현재 이미지 반복 (다음 명령이 와도 계속 같은 이미지)
                 _timer = 0f;
                 ApplyItem(currentIndex);
             }
             else
             {
-                // 수동으로만 다음으로
                 int next = currentIndex + 1;
                 if (next >= items.Count)
                 {
-                    // 더 이상 없으면 멈춤
                     _isPlaying = false;
                     return;
                 }
@@ -260,11 +245,9 @@ public class ImageController : MonoBehaviour
         index = Mathf.Clamp(index, 0, items.Count - 1);
         var item = items[index];
 
-        // 이미지 표시
         if (item.texture != null)
         {
             targetImage.texture = item.texture;
-            // RawImage의 비율을 텍스처에 맞게 조정하고 싶다면 여기서 조정 가능(선택):
             // targetImage.SetNativeSize();
         }
         else
@@ -272,7 +255,6 @@ public class ImageController : MonoBehaviour
             targetImage.texture = null;
         }
 
-        // 캡션 텍스트
         string label = !string.IsNullOrEmpty(item.text)
             ? item.text
             : (item.texture != null ? item.texture.name : string.Empty);
@@ -280,7 +262,6 @@ public class ImageController : MonoBehaviour
 
         if (captionTMP != null) captionTMP.text = label;
 
-        // 새 항목으로 바뀔 때 타이머 초기화 & UI 갱신
         _timer = 0f;
         if (timeLimitClip)
         {
@@ -303,6 +284,6 @@ public class ImageController : MonoBehaviour
             return;
         }
         float remain = Mathf.Max(0f, duration - elapsed);
-        timeTMP.text = remain.ToString("0.00"); // 소수 둘째자리
+        timeTMP.text = remain.ToString("0.00");
     }
 }
